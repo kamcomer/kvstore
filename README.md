@@ -10,6 +10,7 @@ KVStore provides:
 - Raft leader election and term-based role transitions
 - Majority-based write replication with append/heartbeat coordination
 - Write-ahead logging (WAL) for command durability
+- Follower catch-up: a node that was down gets the writes it missed, from the log or a snapshot
 - Term and vote saved to disk before a vote is given, so a restarted node can't vote twice in one term
 - FastAPI endpoints for client traffic and internal node-to-node traffic
 - Runtime metrics for API and peer-RPC behavior
@@ -30,6 +31,7 @@ The system now uses HTTP for both client requests and inter-node coordination.
 - `POST /internal/v1/ping`
 - `POST /internal/v1/vote`
 - `POST /internal/v1/append`
+- `POST /internal/v1/snapshot`
 - `POST /internal/v1/heartbeat`
 - `GET /internal/v1/metrics`
 

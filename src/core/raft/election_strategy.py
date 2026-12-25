@@ -79,7 +79,11 @@ class ElectionStrategy(TimerStrategy):
         quorum = total_nodes // 2 + 1
         if yeahs >= quorum:
             logger.info(f"Node: {self._node.id} is the leader")
-            self._node.role_state.become_leader()
+            try:
+                self._node.role_state.become_leader()
+            except LogError:
+                logger.error("Could not write to the log, giving up leadership")
+                self._node.role_state.become_follower(self._node.term)
 
     def stop(self):
         self._running = False

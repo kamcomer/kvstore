@@ -3,6 +3,7 @@ from typing import Any, Callable, Coroutine, TypeAlias
 from pydantic import BaseModel
 
 from . import Command
+from .types_log import LogEntry
 
 
 class RpcRequest(BaseModel):
@@ -129,6 +130,52 @@ class RpcRequest(BaseModel):
             last_log_index=last_log_index,
             last_log_term=last_log_term,
             payload=cmd,
+        )
+
+    @classmethod
+    def append_entries(
+        cls,
+        node_id: int,
+        node_role: str,
+        term: int,
+        prev_log_index: int,
+        prev_log_term: int,
+        entries: list[LogEntry],
+        commit_index: int,
+    ):
+        """Log entries that follow `prev_log_index`, each with its own term."""
+        return cls(
+            type="APPEND_ENTRY",
+            node_id=node_id,
+            node_role=node_role,
+            term=term,
+            last_log_index=prev_log_index,
+            last_log_term=prev_log_term,
+            commit_index=commit_index,
+            payload=[
+                {"index": e.index, "term": e.term, **e.cmd.model_dump()}
+                for e in entries
+            ],
+        )
+
+    @classmethod
+    def install_snapshot(
+        cls,
+        node_id: int,
+        node_role: str,
+        term: int,
+        last_included_index: int,
+        last_included_term: int,
+        state: dict[str, Any],
+    ):
+        return cls(
+            type="INSTALL_SNAPSHOT",
+            node_id=node_id,
+            node_role=node_role,
+            term=term,
+            last_log_index=last_included_index,
+            last_log_term=last_included_term,
+            payload=state,
         )
 
 

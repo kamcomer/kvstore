@@ -12,7 +12,13 @@ from .types import NodeDetails, RpcRequest, RpcResponse
 
 logger = get_logger(__name__)
 
-IDEMPOTENT_RPC_TYPES = {"PING", "HEARTBEAT", "REQUEST_VOTE", "APPEND_ENTRY"}
+IDEMPOTENT_RPC_TYPES = {
+    "PING",
+    "HEARTBEAT",
+    "REQUEST_VOTE",
+    "APPEND_ENTRY",
+    "INSTALL_SNAPSHOT",
+}
 
 
 class PeerHttpClient:
@@ -107,7 +113,7 @@ class PeerHttpClient:
         if message.type == "REQUEST_VOTE":
             return RpcResponse.vote_response(self.id, self.role, data.get("vote", False))
 
-        if message.type in {"APPEND_ENTRY", "HEARTBEAT"}:
+        if message.type in {"APPEND_ENTRY", "HEARTBEAT", "INSTALL_SNAPSHOT"}:
             if data.get("success"):
                 return RpcResponse.ack(self.id, self.role)
             return RpcResponse.err(self.id, self.role, data)
@@ -120,6 +126,7 @@ class PeerHttpClient:
             "HEARTBEAT": "/internal/v1/heartbeat",
             "REQUEST_VOTE": "/internal/v1/vote",
             "APPEND_ENTRY": "/internal/v1/append",
+            "INSTALL_SNAPSHOT": "/internal/v1/snapshot",
             "CLIENT_WRITE": "/client/v1/kv",
             "CLIENT_GET": "/client/v1/kv",
         }
@@ -147,6 +154,8 @@ class PeerHttpClient:
             payload = message.payload
             if payload and hasattr(payload, "model_dump"):
                 payload = payload.model_dump()
+            if payload and not isinstance(payload, list):
+                payload = [payload]
             return (
                 endpoint,
                 {
@@ -154,8 +163,21 @@ class PeerHttpClient:
                     "term": message.term,
                     "prev_log_index": message.last_log_index,
                     "prev_log_term": message.last_log_term,
+                    "leader_commit": message.commit_index,
                 },
-                [payload] if payload else None,
+                payload or None,
+            )
+
+        if message.type == "INSTALL_SNAPSHOT":
+            return (
+                endpoint,
+                {
+                    "leader_id": message.node_id,
+                    "term": message.term,
+                    "last_included_index": message.last_log_index,
+                    "last_included_term": message.last_log_term,
+                },
+                message.payload,
             )
 
         if message.type == "HEARTBEAT":

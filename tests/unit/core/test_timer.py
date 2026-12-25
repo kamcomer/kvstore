@@ -310,6 +310,7 @@ class TestHeartbeatStrategy:
             return []
 
         node.send_to_all_peers = send_to_all_peers
+        node.sync_lagging_peers = Mock()
         monkeypatch.setattr("src.core.raft.heartbeat_strategy.sleep", AsyncMock())
 
         await strategy._heartbeat_loop()

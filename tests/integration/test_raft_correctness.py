@@ -49,8 +49,8 @@ def test_commit_index_advances_when_index_replicated_by_quorum():
     node = Node.__new__(Node)
     node.id = 1
     node.peers = [object(), object(), object()]  # 4 total nodes
-    node.role_state = SimpleNamespace(role=Role.LEADER)
-    node.log = SimpleNamespace(details=SimpleNamespace(index=6))
+    node.role_state = SimpleNamespace(role=Role.LEADER, term=1)
+    node.log = SimpleNamespace(details=SimpleNamespace(index=6, term=1))
     node.match_index = {2: 6, 3: 6, 4: 2}
     node.commit_index = 0
 
@@ -64,18 +64,13 @@ def test_commit_index_advances_when_index_replicated_by_quorum():
 
 
 @pytest.mark.asyncio
-async def test_append_endpoint_rejects_prev_log_mismatch():
-    fake_node = SimpleNamespace(
-        role_state=SimpleNamespace(term=5, become_follower=lambda _: None),
-        log=SimpleNamespace(
-            details=SimpleNamespace(index=7),
-            replay_log_from=lambda _: None,
-            append=lambda term, cmd: None,
-        ),
-        election_task=SimpleNamespace(reset=lambda: None),
-        id=2,
-    )
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(node=fake_node)))
+async def test_append_endpoint_rejects_prev_log_mismatch(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.core.raft.node.TimerTask.start", lambda self: None)
+    node = Node(2, data_dir=str(tmp_path))
+    node.role_state.term = 5
+    for i in range(7):
+        node.log.append(4, Command(op="SET", key="x", val=i))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(node=node)))
 
     response = await append_entries(
         request=request,
@@ -89,3 +84,4 @@ async def test_append_endpoint_rejects_prev_log_mismatch():
     assert response["success"] is False
     assert response["last_log_index"] == 7
     assert response["peer_id"] == 2
+    node.log.close()

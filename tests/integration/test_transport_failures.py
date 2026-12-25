@@ -25,6 +25,9 @@ class FakeLog:
     def replay_log_from(self, index: int):
         return self._entries.get(index)
 
+    def entries_from(self, index: int, limit: int):
+        return [e for i, e in sorted(self._entries.items()) if i >= index][:limit]
+
 
 def _build_leader_node(send_rpc_impl):
     node = Node.__new__(Node)

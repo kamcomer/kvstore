@@ -35,6 +35,7 @@ class KeyValueStore:
             "SET": self._handle_set,
             "GET": self._handle_get,
             "DELETE": self._handle_delete,
+            "NOOP": self._handle_noop,
         }
 
     def _handle_set(self, cmd: Command) -> KeyValueStoreResponse:
@@ -55,6 +56,10 @@ class KeyValueStore:
         except KeyError:
             pass
         return KeyValueStoreResponse.err()
+
+    def _handle_noop(self, _cmd: Command) -> KeyValueStoreResponse:
+        """A new leader writes one of these to commit entries from earlier terms."""
+        return KeyValueStoreResponse.ok()
 
     def build_from_log(self, log: WriteAheadLog) -> None:
         logger.info("Rebuilding store from log")

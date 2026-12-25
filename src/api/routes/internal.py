@@ -6,7 +6,7 @@ from ...core.config import settings
 from ...core.exceptions import LogError
 from ...core.logging import get_logger
 from ...core.metrics import get_metrics
-from ...core.types import Command
+from ...core.types import Command, LogEntry
 from ...core.raft.role_state import Role
 from ..services import collect_peer_readiness
 
@@ -135,6 +135,16 @@ async def request_vote(
     }
 
 
+def _reject_stale_leader(node, term: int) -> dict[str, Any] | None:
+    """Follow a leader with a current term. Return the refusal for an older one."""
+    if term < node.role_state.term:
+        return {"success": False, "term": node.role_state.term}
+    if term > node.role_state.term:
+        node.role_state.become_follower(term)
+    node.election_task.reset()
+    return None
+
+
 @router.post("/append")
 async def append_entries(
     request: Request,
@@ -142,43 +152,48 @@ async def append_entries(
     term: int,
     prev_log_index: int,
     prev_log_term: int,
+    leader_commit: int = 0,
     entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Log replication append entries."""
     node = get_node(request)
 
-    if term < node.role_state.term:
-        return {
-            "success": False,
-            "term": node.role_state.term,
-        }
+    if refusal := _reject_stale_leader(node, term):
+        return refusal
 
-    if term > node.role_state.term:
-        node.role_state.become_follower(term)
-
-    if prev_log_index > 0:
-        prev_entry = node.log.replay_log_from(prev_log_index)
-        if not prev_entry or prev_entry.term != prev_log_term:
-            return {
-                "success": False,
-                "term": node.role_state.term,
-                "last_log_index": node.log.details.index,
-                "peer_id": node.id,
-            }
-
-    node.election_task.reset()
-
-    if entries:
-        for entry in entries:
-            cmd = Command(**entry) if isinstance(entry, dict) else entry
-            node.log.append(term, cmd)
-
+    # Entries without a term come from a leader on an older version
+    parsed = [
+        LogEntry(index=index, term=entry.get("term", term), cmd=Command(**entry))
+        for index, entry in enumerate(entries or [], start=prev_log_index + 1)
+    ]
+    success = node.append_from_leader(
+        prev_log_index, prev_log_term, parsed, leader_commit
+    )
     return {
-        "success": True,
+        "success": success,
         "term": node.role_state.term,
         "last_log_index": node.log.details.index,
         "peer_id": node.id,
     }
+
+
+@router.post("/snapshot")
+async def install_snapshot(
+    request: Request,
+    leader_id: int,
+    term: int,
+    last_included_index: int,
+    last_included_term: int,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    """Replace this node's data when the entries it needs were compacted away."""
+    node = get_node(request)
+
+    if refusal := _reject_stale_leader(node, term):
+        return refusal
+
+    node.install_snapshot(last_included_index, last_included_term, state)
+    return {"success": True, "term": node.role_state.term}
 
 
 @router.post("/heartbeat")
@@ -193,14 +208,15 @@ async def heartbeat(
     """Leader heartbeat/keepalive."""
     node = get_node(request)
 
-    if term > node.role_state.term:
-        node.role_state.become_follower(term)
+    if refusal := _reject_stale_leader(node, term):
+        return refusal
 
-    node.election_task.reset()
-
-    if commit_index > 0 and commit_index > node.commit_index:
-        node.commit_index = commit_index
-        node._apply_committed()
+    # Only trust the commit index once this log is known to match the leader's
+    if (
+        node.log.details.index >= last_log_index
+        and node._term_at(last_log_index) == last_log_term
+    ):
+        node.advance_commit(min(commit_index, last_log_index))
 
     return {
         "success": True,
