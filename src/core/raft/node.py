@@ -17,6 +17,7 @@ from ..types import (
 )
 from ..util.timer import TimerTask
 from .election_strategy import ElectionStrategy
+from .hard_state import HardState
 from .heartbeat_strategy import HeartbeatStrategy
 from .key_value_store import KeyValueStore
 from .log import WriteAheadLog
@@ -73,6 +74,9 @@ class Node:
         self.role_state._on_become_candidate = self._step_down
 
         self.log = WriteAheadLog(f"kvs_store_{self.id}", path=data_dir)
+        self.hard_state = HardState(f"kvs_store_{self.id}", path=data_dir)
+        self._restore_term_and_vote()
+        self.role_state._persist = self.hard_state.save
         self.store = KeyValueStore()
 
         self.commit_index = 0
@@ -266,14 +270,9 @@ class Node:
 
     async def _handle_vote_request(self, req: RpcRequest) -> RpcResponse:
         try:
-            if req.term > self.role_state.term:
-                self.role_state.become_follower(req.term)
-            logger.debug(f"Vote request from node {req.node_id}, term {req.term}")
-            vote = self.get_vote_decision(
+            vote = self.cast_vote(
                 req.node_id, req.term, req.last_log_index, req.last_log_term
             )
-            logger.debug(f"Vote decision for node {req.node_id}: {vote}")
-            self.role_state.voted_for = req.node_id if vote else None
             return RpcResponse.vote_response(self.id, self.role, vote)
         except LogError:
             return RpcResponse.err(
@@ -361,6 +360,14 @@ class Node:
         self.log.close()
         logger.info("Node %s shutdown complete", self.id)
 
+    def _restore_term_and_vote(self) -> None:
+        term, voted_for = self.hard_state.load()
+        # Data written before votes were saved has only the log's term
+        if self.log.details.term > term:
+            term, voted_for = self.log.details.term, None
+        self.role_state.term = term
+        self.role_state.voted_for = voted_for
+
     def _restore_state_from_storage(self) -> None:
         snapshot = self.log.load_snapshot()
         if snapshot:
@@ -409,6 +416,26 @@ class Node:
 
     # Utility
     ###########################################################################
+    def cast_vote(
+        self,
+        candidate_id: int,
+        candidate_term: int,
+        candidate_last_log_index: int,
+        candidate_last_log_term: int,
+    ) -> bool:
+        """Answer a vote request. A refusal leaves an earlier vote in place."""
+        if candidate_term > self.role_state.term:
+            self.role_state.become_follower(candidate_term)
+        vote = self.get_vote_decision(
+            candidate_id,
+            candidate_term,
+            candidate_last_log_index,
+            candidate_last_log_term,
+        )
+        if vote:
+            self.role_state.record_vote(candidate_id)
+        return vote
+
     def get_vote_decision(
         self,
         candidate_id: int,
@@ -426,7 +453,8 @@ class Node:
             )
             return False
 
-        if self.role_state.voted_for and self.role_state.voted_for != candidate_id:
+        # Compare with None, because 0 is a valid node id
+        if self.role_state.voted_for not in (None, candidate_id):
             logger.info(f"Vote NO: already voted for {self.role_state.voted_for}")
             return False
 

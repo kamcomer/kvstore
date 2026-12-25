@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-25
+
+### Fixed
+- A node could vote for two candidates in the same term, which could elect two leaders. Refusing a vote no longer clears an earlier one, a leader keeps the vote it gave itself, and node id `0` counts as a real vote.
+- The current term and vote are now saved to disk and restored on restart.
+- A candidate ignores ballots from an election whose term has passed.
+
 ## 2026-03-09
 
 ### Added

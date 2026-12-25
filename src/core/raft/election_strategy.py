@@ -2,6 +2,7 @@ from asyncio import sleep
 from typing import Coroutine, Any
 import time
 
+from ..exceptions import LogError
 from ..logging import get_logger
 from ..types import RpcRequest
 from ..util.timer import TimerStrategy
@@ -38,7 +39,12 @@ class ElectionStrategy(TimerStrategy):
     async def _start_election(self):
         logger.info(f"Node: {self._node.id}, Starting election...")
 
-        self._node.role_state.become_candidate(self._node.id)
+        try:
+            self._node.role_state.become_candidate(self._node.id)
+        except LogError:
+            logger.error("Election abandoned: could not save term and vote")
+            return
+        election_term = self._node.term
 
         if hasattr(self._node, "_election_start_time"):
             self._node._election_start_time = time.perf_counter()
@@ -54,6 +60,11 @@ class ElectionStrategy(TimerStrategy):
                 )
             )
         except ValueError:
+            return
+
+        # A newer term may have started while the ballots were coming in
+        if not self._node.is_candidate or self._node.term != election_term:
+            logger.info(f"Ignoring ballots for old term {election_term}")
             return
 
         yeahs = 1

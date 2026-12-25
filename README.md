@@ -10,6 +10,7 @@ KVStore provides:
 - Raft leader election and term-based role transitions
 - Majority-based write replication with append/heartbeat coordination
 - Write-ahead logging (WAL) for command durability
+- Term and vote saved to disk before a vote is given, so a restarted node can't vote twice in one term
 - FastAPI endpoints for client traffic and internal node-to-node traffic
 - Runtime metrics for API and peer-RPC behavior
 
@@ -41,6 +42,7 @@ The system now uses HTTP for both client requests and inter-node coordination.
 
 - `src/core/raft/node.py`: main Raft node behavior (roles, replication, commit/apply)
 - `src/core/raft/log.py`: WAL append/replay
+- `src/core/raft/hard_state.py`: durable term and vote
 - `src/core/peer_http_client.py`: resilient peer RPC transport (timeouts, retries, structured errors)
 - `src/api/main.py`: FastAPI app assembly and middleware
 - `src/api/routes/`: route handlers (`client`, `internal`, `node`)
