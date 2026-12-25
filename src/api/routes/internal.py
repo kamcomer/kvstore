@@ -3,6 +3,7 @@ from typing import Any
 from fastapi import APIRouter, Request, HTTPException
 
 from ...core.config import settings
+from ...core.exceptions import LogError
 from ...core.logging import get_logger
 from ...core.metrics import get_metrics
 from ...core.types import Command
@@ -121,11 +122,11 @@ async def request_vote(
     """Election vote request."""
     node = get_node(request)
 
-    if term > node.role_state.term:
-        node.role_state.become_follower(term)
-
-    vote = node.get_vote_decision(candidate_id, term, last_log_index, last_log_term)
-    node.role_state.voted_for = candidate_id if vote else None
+    try:
+        vote = node.cast_vote(candidate_id, term, last_log_index, last_log_term)
+    except LogError:
+        # A vote that isn't on disk must not be given
+        vote = False
 
     return {
         "vote": vote,

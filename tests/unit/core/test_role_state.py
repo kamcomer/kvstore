@@ -1,7 +1,7 @@
 from src.core.raft.role_state import Role, RoleState
 
 
-def test_become_leader_resets_vote_and_triggers_callback():
+def test_become_leader_keeps_vote_and_triggers_callback():
     callback_calls = []
     state = RoleState(role=Role.FOLLOWER, term=3, voted_for=7)
     state._on_become_leader = lambda: callback_calls.append("leader")
@@ -9,7 +9,7 @@ def test_become_leader_resets_vote_and_triggers_callback():
     state.become_leader()
 
     assert state.role == Role.LEADER
-    assert state.voted_for is None
+    assert state.voted_for == 7
     assert callback_calls == ["leader"]
 
 

@@ -21,10 +21,11 @@ class RoleState:
     _on_become_leader: Callable | None = None
     _on_become_follower: Callable | None = None
     _on_become_candidate: Callable | None = None
+    _persist: Callable[[int, int | None], None] | None = None
 
     def become_leader(self):
+        # Keep the vote: a leader already voted for itself in this term
         self.role = Role.LEADER
-        self.voted_for = None
         if self._on_become_leader:
             self._on_become_leader()
 
@@ -33,6 +34,7 @@ class RoleState:
         if term > self.term:
             self.term = term
             self.voted_for = None
+            self._save()
         if self._on_become_follower:
             self._on_become_follower()
 
@@ -40,5 +42,15 @@ class RoleState:
         self.role = Role.CANDIDATE
         self.term += 1
         self.voted_for = node_id
+        self._save()
         if self._on_become_candidate:
             self._on_become_candidate()
+
+    def record_vote(self, candidate_id: int) -> None:
+        """Record a granted vote. It is on disk before this returns."""
+        self.voted_for = candidate_id
+        self._save()
+
+    def _save(self) -> None:
+        if self._persist:
+            self._persist(self.term, self.voted_for)

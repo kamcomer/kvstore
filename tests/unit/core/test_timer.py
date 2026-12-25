@@ -138,6 +138,10 @@ class TestElectionStrategy:
             def term(self):
                 return self.role_state.term
 
+            @property
+            def is_candidate(self):
+                return self.role_state.role == Role.CANDIDATE
+
         node = FakeNode()
         node.send_to_all_peers = AsyncMock(
             return_value=[
