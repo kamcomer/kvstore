@@ -1,6 +1,8 @@
+import asyncio
+
 from fastapi import HTTPException
 
-from ...core.types import Command, RpcRequest
+from ...core.types import Command
 
 
 def leader_unavailable_error(node) -> HTTPException:
@@ -19,37 +21,28 @@ def leader_unavailable_error(node) -> HTTPException:
 
 
 async def replicate_and_commit(node, cmd: Command, logger) -> bool:
+    """Write to the leader's log, then wait until a majority has the entry.
+
+    False means the write isn't confirmed. It stays in the log, so it can still
+    commit later if this node remains leader.
+    """
+    term = node.role_state.term
+    node.log.append(term, cmd)
+    index = node.log.details.index
+
     if len(node.peers) == 0:
-        node.log.append(node.role_state.term, cmd)
-        node.match_index[node.id] = node.log.details.index
         node._update_commit_index()
         return True
 
-    next_index = node.log.details.index + 1
-    responses = await node.send_to_all_peers(
-        RpcRequest.append_entry(
-            node.id,
-            node.role,
-            node.role_state.term,
-            node.log.details.index,
-            node.log.details.term,
-            cmd,
+    pending = {node.sync_peer(peer) for peer in node.peers}
+    while pending and node.commit_index < index:
+        _, pending = await asyncio.wait(
+            pending, return_when=asyncio.FIRST_COMPLETED
         )
-    )
 
-    acked_peer_ids = [res.node_id for res in responses if res.is_ack]
-    follower_acks = len(acked_peer_ids)
-    logger.info(
-        "Acknowledged by %s peers (need quorum %s)",
-        follower_acks,
-        node._quorum_size(),
+    committed = (
+        node.is_leader and node.role_state.term == term and node.commit_index >= index
     )
-    if not node._has_majority(follower_acks):
-        return False
-
-    node.log.append(node.role_state.term, cmd)
-    node.match_index[node.id] = node.log.details.index
-    for peer_id in acked_peer_ids:
-        node.update_match_index(peer_id, next_index)
-    node._update_commit_index()
-    return True
+    if not committed:
+        logger.warning("Entry %s did not reach a majority", index)
+    return committed

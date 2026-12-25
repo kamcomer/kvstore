@@ -29,6 +29,7 @@ async def test_node_shutdown_stops_tasks_closes_peers_and_log():
     peer_a = SimpleNamespace(id=2, close=AsyncMock())
     peer_b = SimpleNamespace(id=3, close=AsyncMock())
     node.peers = [peer_a, peer_b]
+    node._sync_tasks = {}
 
     await Node.shutdown(node)
 

@@ -2,6 +2,7 @@ import asyncio
 import functools
 import random
 import time
+from typing import Any
 
 from ..config import settings
 from ..exceptions import LogError
@@ -11,6 +12,7 @@ from ..peer_http_client import PeerHttpClient
 from ..types import (
     Command,
     LogDetails,
+    LogEntry,
     NodeDetails,
     RpcRequest,
     RpcResponse,
@@ -41,6 +43,8 @@ logger = get_logger(__name__)
 DEFAULT_ELECTION_TIMEOUT_MAX = 2.0
 DEFAULT_ELECTION_TIMEOUT_MIN = 1.0
 DEFAULT_HEARTBEAT_TIMEOUT = 0.1
+# Entries sent to a follower in one request while it catches up
+SYNC_BATCH_SIZE = 200
 
 
 class Node:
@@ -85,6 +89,8 @@ class Node:
 
         self.peers: list[PeerHttpClient] = []
         self.match_index: dict[int, int] = {}
+        self.next_index: dict[int, int] = {}
+        self._sync_tasks: dict[int, asyncio.Task[bool]] = {}
 
         logger.info(f"Node initialized: {self.details}")
 
@@ -105,6 +111,12 @@ class Node:
         self._schedule_role_label(ROLE_LABEL_LEADER)
 
         self.match_index = {peer.id: 0 for peer in self.peers}
+        self.next_index = {
+            peer.id: self.log.details.index + 1 for peer in self.peers
+        }
+        # Entries from earlier terms only commit once one from this term does.
+        # Heartbeats notice that followers lack this entry and send it.
+        self.log.append(self.role_state.term, Command(op="NOOP", key="", val=None))
 
         metrics = get_metrics()
         metrics.increment_counter_sync("raft_role_changes.leader")
@@ -340,6 +352,173 @@ class Node:
         await peer.close()
         return False
 
+    # REPLICATION: LEADER SIDE
+    ############################################################################
+    def sync_lagging_peers(self) -> None:
+        """Start sending missing entries to every peer known to be behind."""
+        if not self.is_leader:
+            return
+        for peer in self.peers:
+            if self.match_index.get(peer.id, 0) < self.log.details.index:
+                self.sync_peer(peer)
+
+    def sync_peer(self, peer: PeerHttpClient) -> asyncio.Task[bool]:
+        """Bring a peer's log up to date, joining a sync already under way."""
+        task = self._sync_tasks.get(peer.id)
+        if task is None or task.done():
+            task = asyncio.create_task(self._sync_peer(peer))
+            self._sync_tasks[peer.id] = task
+        return task
+
+    async def _sync_peer(self, peer: PeerHttpClient) -> bool:
+        term = self.role_state.term
+        try:
+            while self.is_leader and self.role_state.term == term:
+                last_index = self.log.details.index
+                if self.match_index.get(peer.id, 0) >= last_index:
+                    return True
+
+                next_index = self.next_index.get(peer.id, last_index + 1)
+                request, sent_up_to = self._build_sync_request(next_index)
+                response = await peer.send_rpc(request)
+
+                if not self.is_leader or self.role_state.term != term:
+                    return False
+                if response.is_ack:
+                    self.next_index[peer.id] = sent_up_to + 1
+                    self.update_match_index(peer.id, sent_up_to)
+                    continue
+
+                payload = response.payload or {}
+                if payload.get("term", 0) > term:
+                    self.role_state.become_follower(payload["term"])
+                    return False
+                if "last_log_index" not in payload or next_index <= 1:
+                    return False
+                # The logs differ before next_index, so step back and try again
+                self.next_index[peer.id] = max(
+                    1, min(next_index - 1, payload["last_log_index"] + 1)
+                )
+        except (LogError, ConnectionError, TimeoutError, OSError) as exc:
+            logger.warning("Failed to sync peer %s: %s", peer.id, exc)
+        return False
+
+    def _build_sync_request(self, next_index: int) -> tuple[RpcRequest, int]:
+        """Return the next request for a peer, and the last index it covers."""
+        if next_index <= self.log.snapshot_index:
+            snapshot = self.log.load_snapshot()
+            if snapshot is None:
+                raise LogError("Snapshot file is missing")
+            index = snapshot["last_included_index"]
+            return (
+                RpcRequest.install_snapshot(
+                    self.id,
+                    self.role,
+                    self.role_state.term,
+                    index,
+                    snapshot["last_included_term"],
+                    snapshot["state"],
+                ),
+                index,
+            )
+
+        prev_index = next_index - 1
+        prev_term = self._term_at(prev_index)
+        if prev_term is None:
+            raise LogError(f"No entry at index {prev_index}")
+        entries = self.log.entries_from(next_index, SYNC_BATCH_SIZE)
+        return (
+            RpcRequest.append_entries(
+                self.id,
+                self.role,
+                self.role_state.term,
+                prev_index,
+                prev_term,
+                entries,
+                self.commit_index,
+            ),
+            prev_index + len(entries),
+        )
+
+    # REPLICATION: FOLLOWER SIDE
+    ############################################################################
+    def _term_at(self, index: int) -> int | None:
+        """Term of a log entry, or None if this node doesn't have it."""
+        if index == 0:
+            return 0
+        if index == self.log.details.index:
+            return self.log.details.term
+        if index > self.log.details.index:
+            return None
+        entry = self.log.replay_log_from(index)
+        if entry:
+            return entry.term
+        if index == self.log.snapshot_index:
+            return self.log.snapshot_term
+        return None
+
+    def append_from_leader(
+        self,
+        prev_index: int,
+        prev_term: int,
+        entries: list[LogEntry],
+        leader_commit: int,
+    ) -> bool:
+        """Store entries that follow `prev_index`. False if the logs don't match there."""
+        # Anything inside the snapshot is committed, so it matches every leader
+        if (
+            prev_index >= self.log.snapshot_index
+            and self._term_at(prev_index) != prev_term
+        ):
+            return False
+
+        last_index = prev_index + len(entries)
+        entries = [e for e in entries if e.index > self.log.snapshot_index]
+        if entries:
+            existing = self.log.entries_from(entries[0].index, len(entries))
+            for mine, theirs in zip(existing, entries):
+                if mine.term != theirs.term:
+                    self._truncate_log(theirs.index)
+                    break
+            self.log.append_entries(
+                [e for e in entries if e.index > self.log.details.index]
+            )
+
+        self.advance_commit(min(leader_commit, last_index))
+        return True
+
+    def install_snapshot(self, index: int, term: int, state: dict[str, Any]) -> None:
+        if index <= self.log.snapshot_index:
+            return
+        self.log.install_snapshot(index, term, state)
+        # Entries after the snapshot are kept only when they follow on from it
+        self.commit_index = max(index, min(self.commit_index, self.log.details.index))
+        self._rebuild_store(self.commit_index)
+
+    def advance_commit(self, index: int) -> None:
+        """Commit up to `index`, which must be known to match the leader's log."""
+        if index > self.commit_index:
+            self.commit_index = index
+            self._apply_committed()
+
+    def _truncate_log(self, index: int) -> None:
+        logger.info("Node %s: Dropping entries from index %s", self.id, index)
+        self.log.truncate_from(index)
+        # After a restart the store can hold entries that never committed
+        if self.last_applied >= index:
+            self.commit_index = min(self.commit_index, index - 1)
+            self._rebuild_store(index - 1)
+
+    def _rebuild_store(self, up_to: int) -> None:
+        """Reload the snapshot, then apply log entries up to an index."""
+        snapshot = self.log.load_snapshot()
+        self.store.value_store = dict(snapshot["state"]) if snapshot else {}
+        self.last_applied = self.log.snapshot_index
+        for entry in self.log.replay_log():
+            if self.last_applied < entry.index <= up_to:
+                self.store.apply(entry.cmd)
+                self.last_applied = entry.index
+
     async def close_peer_sessions(self) -> None:
         for peer in self.peers:
             try:
@@ -356,6 +535,9 @@ class Node:
         logger.info("Node %s shutdown started", self.id)
         self.heartbeat_task.stop()
         self.election_task.stop()
+        for task in self._sync_tasks.values():
+            task.cancel()
+        await asyncio.gather(*self._sync_tasks.values(), return_exceptions=True)
         await self.close_peer_sessions()
         self.log.close()
         logger.info("Node %s shutdown complete", self.id)
@@ -539,10 +721,16 @@ class Node:
         for candidate in sorted(candidate_indexes, reverse=True):
             if candidate <= self.commit_index:
                 continue
+            # The leader is the 1, so leave out its own entry in match_index
             replicated_count = 1 + sum(
-                1 for idx in self.match_index.values() if idx >= candidate
+                1
+                for peer_id, idx in self.match_index.items()
+                if peer_id != self.id and idx >= candidate
             )
             if replicated_count >= self._quorum_size():
+                # Raft only counts replicas for entries from the leader's own term
+                if self._term_at(candidate) != self.role_state.term:
+                    return
                 old_commit = self.commit_index
                 self.commit_index = candidate
                 logger.info(
@@ -561,14 +749,18 @@ class Node:
     def _apply_committed(self) -> None:
         """Apply all committed entries to the state machine."""
         applied_any = False
-        while self.last_applied < self.commit_index:
-            self.last_applied += 1
-            entry = self.log.replay_log_from(self.last_applied)
-            if entry:
-                self.store.apply(entry.cmd)
-                applied_any = True
-                logger.info(
-                    f"Node {self.id}: Applied entry index {self.last_applied}, cmd={entry.cmd}"
-                )
+        missing = self.commit_index - self.last_applied
+        if missing <= 0:
+            return
+        for entry in self.log.entries_from(self.last_applied + 1, missing):
+            # Never skip an entry: a gap means it hasn't arrived yet
+            if entry.index != self.last_applied + 1:
+                break
+            self.store.apply(entry.cmd)
+            self.last_applied = entry.index
+            applied_any = True
+            logger.info(
+                f"Node {self.id}: Applied entry index {self.last_applied}, cmd={entry.cmd}"
+            )
         if applied_any:
             self._maybe_create_snapshot()

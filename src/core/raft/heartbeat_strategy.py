@@ -31,6 +31,7 @@ class HeartbeatStrategy(TimerStrategy):
                         self._node.commit_index,
                     )
                 )
+                self._node.sync_lagging_peers()
             except ValueError:
                 logger.warning("Cannot send heartbeat, no peers registered")
                 pass

@@ -63,8 +63,11 @@ def test_commit_index_boundary_matrix(
     node = Node.__new__(Node)
     node.id = 1
     node.peers = [SimpleNamespace(id=i) for i in range(2, total_nodes + 1)]
-    node.role_state = SimpleNamespace(role=Role.LEADER)
-    node.log = SimpleNamespace(details=SimpleNamespace(index=7))
+    node.role_state = SimpleNamespace(role=Role.LEADER, term=1)
+    node.log = SimpleNamespace(
+        details=SimpleNamespace(index=7, term=1),
+        replay_log_from=lambda _: SimpleNamespace(term=1),
+    )
     node.match_index = dict(peer_match_indexes)
     node.commit_index = 0
 

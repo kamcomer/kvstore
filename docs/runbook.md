@@ -49,6 +49,7 @@ Use this when a node restarts slowly, has large logs, or state divergence is sus
 4. Validate state:
    - compare committed key set with leader after catch-up
    - verify `commit_index`/`last_applied` advance normally
+   - catch-up starts with the leader's next heartbeat; look for `Failed to sync peer` in the leader's logs if it doesn't
 5. If replay/snapshot errors occur:
    - restore from last known-good persistent volume backup
    - rejoin node and allow leader replication catch-up
